@@ -1,0 +1,1 @@
+export const MODEL_CATALOG_MAX_BYTES = 512 * 1_024;

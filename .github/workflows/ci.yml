@@ -1,0 +1,149 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main, "epic/**"]
+  workflow_dispatch:
+    inputs:
+      base_sha:
+        description: Optional base SHA for the changed-files checks
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  policy-gate:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      checks: read
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: Check PR policy (I4/I5)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MISSION_CONTROL_APP_ID: ${{ vars.MISSION_CONTROL_APP_ID }}
+        run: node tools/check-pr-policy.ts --warn-only
+
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    outputs:
+      smoke: ${{ steps.package_smoke.outputs.result }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        # Reads the exact `packageManager` pin from root package.json.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Verify release PR has no unconsumed changesets
+        if: github.event_name == 'pull_request' && github.head_ref == 'changeset-release/main'
+        run: node tools/check-release-changesets.ts
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.inputs.base_sha }}
+      - id: package_smoke
+        name: Pack and smoke cycling-coach
+        run: |
+          set -euo pipefail
+          PACKAGE=cycling-coach
+          PACK_DIR="/tmp/smoke-pack-$PACKAGE"
+          mkdir -p "$PACK_DIR"
+          pnpm --dir "packages/$PACKAGE" pack --pack-destination "$PACK_DIR"
+          TARBALL=$(find "$PACK_DIR" -maxdepth 1 -name '*.tgz' -print -quit)
+          pnpm check:published-package -- "$TARBALL"
+          mkdir -p "/tmp/smoke-consumer-$PACKAGE"
+          cd "/tmp/smoke-consumer-$PACKAGE"
+          npm init -y > /dev/null
+          npm install "$TARBALL" --ignore-scripts
+          timeout 30 node "node_modules/$PACKAGE/dist/index.js" --help
+          printf 'result=success\n' >> "$GITHUB_OUTPUT"
+      - name: Changeset presence (warn-only)
+        if: github.event_name == 'pull_request'
+        run: |
+          base="${{ github.event.pull_request.base.sha }}"
+          subject="$(git log -1 --format=%s)"
+          if printf '%s' "$subject" | grep -qE '^(chore|ci)(\(|:)'; then
+            echo "::notice::chore/ci commit — changeset not expected, skipping check."
+            exit 0
+          fi
+          if git diff --name-only "$base"...HEAD -- '.changeset/*.md' | grep -q .; then
+            echo "::notice::Changeset present."
+          else
+            echo "::warning::No changeset found for this PR. Behavioral/user-facing changes should ship a .changeset/*.md. chore:/ci: PRs are exempt."
+          fi
+
+  test-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Build workspace packages for Linux tests
+        run: pnpm -r build
+      - name: Test workspace on Linux (shard ${{ matrix.shard }}/4)
+        run: pnpm exec vitest run --shard=${{ matrix.shard }}/4
+
+  test:
+    needs: [check, test-linux, policy-gate]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require consolidated Linux checks, parallel test shards, and PR policy gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CHECK_RESULT: ${{ needs.check.result }}
+          TEST_LINUX_RESULT: ${{ needs.test-linux.result }}
+          POLICY_GATE_RESULT: ${{ needs.policy-gate.result }}
+        run: |
+          printf 'event=%s\ncheck=%s\ntest-linux=%s\npolicy-gate=%s\n' "$EVENT_NAME" "$CHECK_RESULT" "$TEST_LINUX_RESULT" "$POLICY_GATE_RESULT"
+          test "$CHECK_RESULT" = success
+          test "$TEST_LINUX_RESULT" = success
+          if [ "$EVENT_NAME" = pull_request ]; then
+            test "$POLICY_GATE_RESULT" = success
+          else
+            test "$POLICY_GATE_RESULT" = success || test "$POLICY_GATE_RESULT" = skipped
+          fi
+
+  smoke:
+    needs: check
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require package smoke evidence
+        env:
+          CHECK_RESULT: ${{ needs.check.result }}
+          SMOKE_RESULT: ${{ needs.check.outputs.smoke }}
+        run: |
+          printf 'check=%s\nsmoke=%s\n' "$CHECK_RESULT" "$SMOKE_RESULT"
+          test "$CHECK_RESULT" = success
+          test "$SMOKE_RESULT" = success

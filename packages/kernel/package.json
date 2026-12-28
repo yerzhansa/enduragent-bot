@@ -1,0 +1,42 @@
+{
+  "name": "@enduragent/kernel",
+  "version": "0.3.7",
+  "private": true,
+  "description": "Portable compute, store, and Reference kernel; I/O flows through injected ports.",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    "./ports": "./dist/ports.js",
+    "./store": "./dist/store.js",
+    "./archive": "./dist/archive/index.js",
+    "./ingest": "./dist/ingest/index.js",
+    "./reference/metrics": "./dist/reference/metrics.js",
+    "./reference/registry": "./dist/reference/registry.js",
+    "./reference/schemas": "./dist/reference/schemas.js",
+    "./reference/validation": "./dist/reference/validation.js",
+    "./reference/cs-resolution": "./dist/reference/cs-resolution.js",
+    "./reference/freshness": "./dist/reference/freshness.js",
+    "./reference/errors": "./dist/reference/errors.js",
+    "./reference/trademark-policy": "./dist/reference/trademark-policy.js",
+    "./reference/capture": "./dist/reference/capture.js",
+    "./reference/local-bundle": "./dist/reference/local-bundle.js",
+    "./concurrency": "./dist/concurrency.js"
+  },
+  "scripts": {
+    "build": "tsup",
+    "check": "tsc --noEmit",
+    "test": "pnpm --dir ../.. exec vitest run --project workspace packages/kernel/tests"
+  },
+  "dependencies": {
+    "fflate": "0.8.3",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "tsup": "^8.4.0",
+    "typescript": "^6.0.2",
+    "vitest": "^4.1.11"
+  },
+  "license": "MIT"
+}

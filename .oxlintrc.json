@@ -1,0 +1,40 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "categories": {
+    "correctness": "error"
+  },
+  "rules": {
+    "no-empty": "warn",
+    "no-empty-function": "warn",
+    "no-warning-comments": [
+      "warn",
+      {
+        "terms": [
+          "todo",
+          "fixme",
+          "hack",
+          "xxx"
+        ]
+      }
+    ],
+    "typescript/ban-ts-comment": "warn",
+    "typescript/no-explicit-any": "warn",
+    "typescript/no-non-null-assertion": "warn"
+  },
+  "overrides": [
+    {
+      "files": [
+        "**/*.test.*",
+        "**/*.spec.*",
+        "**/tests/**",
+        "**/test/**",
+        "**/e2e/**",
+        "**/fixtures/**"
+      ],
+      "rules": {
+        "no-empty-function": "off",
+        "typescript/no-non-null-assertion": "off"
+      }
+    }
+  ]
+}
