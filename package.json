@@ -52,7 +52,7 @@
     "coverage:reference": "tsx tools/measure-reference-coverage.ts"
   },
   "devDependencies": {
-    "@changesets/cli": "^2.27.0",
+    "@changesets/cli": "^3.2.0",
     "@enduragent/coach-contract": "workspace:*",
     "@enduragent/core": "workspace:*",
     "@enduragent/engine": "workspace:*",
