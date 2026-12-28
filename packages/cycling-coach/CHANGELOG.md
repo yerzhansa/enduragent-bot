@@ -1,5 +1,43 @@
 # cycling-coach
 
+## 2026.12.28
+
+### Patch Changes
+
+- 5dff96d: fix(coach): give Claude 5 models their full reply size instead of 4,096 tokens
+
+  User-facing: Replies from Claude Sonnet 5.5, Opus 5.5, Haiku 5.5, Fable 5.2 and Sonnet 5 are no longer cut off after about 4,000 tokens of thinking and text.
+
+- 5dff96d: fix(coach): give the coach power and heart rate for each lap and each interval of a ride
+
+  User-facing: The coach can now show power and heart rate for each lap and each interval of a ride synced from intervals.icu.
+
+- 5dff96d: fix(coach): stop capping conversation summaries at 1,000 output tokens
+
+  User-facing: Conversation summaries are no longer cut short by a token limit.
+
+- 5dff96d: fix(core): fall back to free models that are answering when OpenRouter's free router fails
+
+  User-facing: The free OpenRouter model now fails less often, because its backup models are ones that currently answer.
+
+- 5dff96d: User-facing: You can now pick Claude Sonnet 5.6, Claude Opus 5.6, Gemini Helium, MiniMax M4 and GLM-5.4 in setup, and outdated models are gone from the list.
+  User-facing: New ChatGPT sign-ins now start on GPT-6 Luna. If you used GPT-5.6 Sol or GPT-5.6 Luna with ChatGPT, the coach moves you to GPT-6 Luna, because ChatGPT no longer offers them.
+  User-facing: The model list no longer labels a model as "recommended".
+
+  Bundled model catalog seed revision 13, matching the published catalog revision 13. New defaults: Anthropic `claude-sonnet-5-6`, ChatGPT sign-in and Codex agent `gpt-6-luna`, MiniMax `MiniMax-M4`, Z.ai `glm-5.4`. Saved configs that name `gpt-5.6-sol` or `gpt-5.6-luna` on ChatGPT sign-in, or `gpt-5.6-sol` on the Codex agent, load with `gpt-6-luna`. Every other id the list dropped is still served by its provider, so a saved choice is kept. The published `gpt-6.3-astra` entry needs a compatibility profile this package does not install, so it is not offered.
+
+- 5dff96d: feat(usage-events): send a session id, the version an update came from and, in the terminal, the OS version and CPU type
+
+  User-facing: With usage data on, the bot now also sends a random session id, the version it updated from and, in the terminal, your OS version and CPU type. It never sends your messages, your Plan or your ride data.
+
+- 5dff96d: feat(usage-events): report a reply that ran out of time as `timeout`, apart from `network`
+
+  User-facing: With usage data on, a coach reply that ran out of time is now counted as a timeout, apart from a lost connection.
+
+- 5dff96d: fix(core): skip the workout store's folder sync on Windows, which refuses it
+
+  User-facing: On Windows, the coach can finish its replies again instead of saying "The coach couldn't respond."
+
 ## 2026.12.27
 
 ### Patch Changes

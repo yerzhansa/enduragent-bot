@@ -1,5 +1,12 @@
 # @enduragent/sport-running
 
+## 0.1.26
+
+### Patch Changes
+
+- Updated dependencies [5dff96d]
+  - @enduragent/engine@0.4.6
+
 ## 0.1.25
 
 ### Patch Changes

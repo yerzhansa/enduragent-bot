@@ -1,6 +1,6 @@
 {
   "name": "running-coach",
-  "version": "0.0.31",
+  "version": "0.0.32",
   "private": true,
   "description": "AI running coaching agent — BYOK + intervals.icu + Telegram.",
   "type": "module",
