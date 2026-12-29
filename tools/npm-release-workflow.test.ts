@@ -552,6 +552,53 @@ describe("protected-main npm workflow boundaries", () => {
   });
 });
 
+describe("public verification loop", () => {
+  function verifyUntil(success: number) {
+    const step = job(release, "verify-npm-publication").steps.find((entry) =>
+      entry.run?.includes("npm-release.ts verify-public"),
+    );
+    if (!step?.run) throw new Error("Missing public verification step");
+    const fakes = `tries=0
+node() { echo "node $*"; tries=$((tries + 1)); [ "$tries" = ${success} ]; }
+sleep() { echo "sleep $*"; }`;
+    const result = spawnSync("/bin/bash", ["-e", "-c", `${fakes}\n${step.run}`], {
+      encoding: "utf8",
+      env: { PATH: ["/usr/bin", "/bin"].join(delimiter), RUNNER_TEMP: "/runner" },
+    });
+    const calls = result.stdout.trim().split("\n");
+    return {
+      result,
+      calls,
+      checks: calls.filter((call) => call.startsWith("node ")),
+      waited: calls
+        .filter((call) => call.startsWith("sleep "))
+        .reduce((total, call) => total + Number(call.slice("sleep ".length)), 0),
+    };
+  }
+
+  it("fails after more than the five minutes that npm may answer from a cache", () => {
+    const { result, calls, checks, waited } = verifyUntil(0);
+    expect(result.status, result.stderr).toBe(1);
+    expect(waited).toBeGreaterThan(300);
+    expect(calls.at(-1)).toBe(checks.at(-1));
+    expect([...new Set(checks)]).toEqual([
+      "node tools/npm-release.ts verify-public /runner/npm-release",
+    ]);
+  });
+
+  it.each([1, 2, 5])("succeeds as soon as try %s succeeds", (success) => {
+    const { result, calls, checks } = verifyUntil(success);
+    expect(result.status, result.stderr).toBe(0);
+    expect(checks).toHaveLength(success);
+    expect(calls.at(-1)).toBe(checks.at(-1));
+  });
+
+  it("still succeeds on the last try", () => {
+    const tries = verifyUntil(0).checks.length;
+    expect(verifyUntil(tries).result.status).toBe(0);
+  });
+});
+
 describe("release job graph", () => {
   const publishing = [
     "primary-intent",
@@ -638,18 +685,37 @@ describe("release job graph", () => {
     },
   );
 
-  it.each(["primary-intent", "alias-intent"])(
+  function alone(name: string, outcomes: Scenario["outcomes"], ref?: string) {
+    const jobs = Object.fromEntries(
+      Object.keys(graph).map((key) => [key, key === name ? graph[key] : { needs: [] }]),
+    );
+    return simulate("prepare", { ...nothingPublished, ...outcomes }, { jobs, ref }).get(name)
+      ?.result;
+  }
+
+  it.each(["primary-intent", "primary-publish", "alias-intent", "alias-publish"])(
     "%s waits for publisher-tools even when every other job succeeds",
     (name) => {
-      const alone = Object.fromEntries(
-        Object.keys(graph).map((key) => [key, key === name ? graph[key] : { needs: [] }]),
-      );
-      const result = (outcomes: Scenario["outcomes"]) =>
-        simulate("prepare", outcomes, { jobs: alone }).get(name)?.result;
-      expect(result({})).toBe("success");
-      expect(result({ "publisher-tools": failed })).toBe("skipped");
+      expect(alone(name, {})).toBe("success");
+      expect(alone(name, { "publisher-tools": failed })).toBe("skipped");
     },
   );
+
+  it.each([
+    "primary-intent",
+    "primary-publish",
+    "alias-intent",
+    "alias-publish",
+    "verify-npm-publication",
+  ])("%s refuses another branch even when every other job succeeds", (name) => {
+    expect(alone(name, {}, "refs/heads/main")).toBe("success");
+    expect(alone(name, {}, "refs/heads/feature")).toBe("skipped");
+  });
+
+  it("verify-npm-publication waits for parse-tag even when every other job succeeds", () => {
+    expect(alone("verify-npm-publication", {})).toBe("success");
+    expect(alone("verify-npm-publication", { "parse-tag": failed })).toBe("skipped");
+  });
 
   it("finalize verifies without publisher-tools", () => {
     const runs = simulate("finalize");

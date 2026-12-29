@@ -560,9 +560,9 @@ jobs:
       - name: Verify both public packages and signed workflow provenance
         run: |
           set -euo pipefail
-          for attempt in 1 2 3; do
+          for attempt in {1..14}; do
             if node tools/npm-release.ts verify-public "$RUNNER_TEMP/npm-release"; then exit 0; fi
-            if [ "$attempt" != 3 ]; then sleep 30; fi
+            if [ "$attempt" != 14 ]; then sleep 30; fi
           done
           exit 1
 

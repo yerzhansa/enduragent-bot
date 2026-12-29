@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -11,6 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   acceptedReceipt,
@@ -64,6 +66,9 @@ const routes = new Map<string, unknown>();
 const requests: { path: string; method: string; body?: unknown }[] = [];
 const mutations = new Map<string, unknown>();
 const publicFiles = new Map<string, Uint8Array<ArrayBuffer> | string>();
+type Failure = "network" | "timeout" | "body" | number;
+const failures = new Map<string, Failure[]>();
+const signals: unknown[] = [];
 type PackageName = "cycling-coach" | "enduragent";
 let binaries: string;
 let directory: string;
@@ -176,14 +181,36 @@ function installViews(views: Record<string, string>) {
   writeFileSync(join(directory, "npm-views.json"), json(views));
 }
 
-function npmCalls(): unknown[] {
-  const path = join(directory, "npm-calls");
+function recorded(file: string): unknown[] {
+  const path = join(directory, file);
   if (!existsSync(path)) return [];
   return readFileSync(path, "utf8")
     .trim()
     .split("\n")
     .map((line) => JSON.parse(line));
 }
+
+const npmCalls = () => recorded("npm-calls");
+
+function fail(failure: Failure): Response {
+  if (failure === "network") throw new TypeError("fetch failed");
+  if (failure === "timeout") throw new DOMException("The operation timed out", "TimeoutError");
+  if (failure !== "body") return new Response("{}", { status: failure });
+  const cut = new ReadableStream({ start: (body) => body.error(new TypeError("terminated")) });
+  return new Response(cut);
+}
+
+function skipWaits(during: () => void = () => undefined): number[] {
+  const waits: number[] = [];
+  vi.stubGlobal("setTimeout", (done: () => void, delay: number) => {
+    waits.push(delay);
+    during();
+    queueMicrotask(done);
+  });
+  return waits;
+}
+
+const requestsTo = (path: string) => requests.filter((request) => request.path === path);
 
 const viewOf = (spec: string) => [
   "view",
@@ -195,9 +222,15 @@ const viewOf = (spec: string) => [
 beforeAll(() => {
   binaries = mkdtempSync(join(tmpdir(), "npm-release-binaries-"));
   for (const [name, body] of Object.entries({
-    gh: `const {readFileSync} = require('node:fs');
+    gh: `const {appendFileSync, existsSync, readFileSync, rmSync} = require('node:fs');
 const id = /\\/(900|901|902)\\/zip$/.exec(process.argv[3] ?? '')?.[1];
 if (!id) throw new Error('Unexpected fake GitHub command');
+appendFileSync(process.env.FAKE_DIRECTORY + '/gh-calls', id + '\\n');
+const broken = process.env.FAKE_DIRECTORY + '/gh-fails-once';
+if (existsSync(broken)) {
+  rmSync(broken);
+  process.exit(1);
+}
 process.stdout.write(readFileSync(id === '900' ? process.env.FAKE_ARTIFACT_ZIP : process.env.FAKE_DIRECTORY + '/receipt-' + id + '.zip'));`,
     npm: `const {appendFileSync, existsSync, readFileSync} = require('node:fs');
 const args = process.argv.slice(2);
@@ -218,12 +251,8 @@ afterAll(() => {
   rmSync(binaries, { recursive: true, force: true });
 });
 
-beforeEach(() => {
-  directory = mkdtempSync(join(tmpdir(), "npm-release-contract-"));
-  routes.clear();
-  requests.length = 0;
-  mutations.clear();
-  publicFiles.clear();
+function installRelease(version: string) {
+  const tag = `cycling-coach@${version}`;
   const archives = (["cycling-coach", "enduragent"] as const).map((name) => {
     const folder = join(directory, name);
     mkdirSync(join(folder, "package"), { recursive: true });
@@ -257,7 +286,7 @@ beforeEach(() => {
     archives,
   });
   writeFileSync(join(directory, "release-manifest.json"), json(release));
-  const artifactZip = zip("prepared.zip", directory, [
+  const artifactZip = zip(`prepared-${version}.zip`, directory, [
     "release-manifest.json",
     ...archives.map((archive) => archive.filename),
   ]);
@@ -286,9 +315,6 @@ beforeEach(() => {
     encoding: "base64",
     content: Buffer.from(json({ name: "cycling-coach", version })).toString("base64"),
   });
-  installRun(coordinator, "version-pr.yml", "push", "package-coordinator");
-  installRun(preparation, "release.yml", "workflow_dispatch", "smoke");
-  installRun(publisher, "release.yml", "workflow_dispatch", "primary-intent");
   routes.set("actions/artifacts/900", {
     id: 900,
     expired: false,
@@ -296,6 +322,22 @@ beforeEach(() => {
     digest: `sha256:${reservation.artifactDigest}`,
     workflow_run: { id: Number(preparation.runId), head_sha: preparation.workflowCommit },
   });
+  vi.stubEnv("RELEASE_TAG", tag);
+  vi.stubEnv("FAKE_ARTIFACT_ZIP", artifactZip);
+}
+
+beforeEach(() => {
+  directory = mkdtempSync(join(tmpdir(), "npm-release-contract-"));
+  routes.clear();
+  requests.length = 0;
+  mutations.clear();
+  publicFiles.clear();
+  failures.clear();
+  signals.length = 0;
+  installRelease(version);
+  installRun(coordinator, "version-pr.yml", "push", "package-coordinator");
+  installRun(preparation, "release.yml", "workflow_dispatch", "smoke");
+  installRun(publisher, "release.yml", "workflow_dispatch", "primary-intent");
   for (const name of ["npm-production", "npm-stage"]) {
     routes.set(`environments/${name}`, {
       can_admins_bypass: false,
@@ -316,10 +358,8 @@ beforeEach(() => {
   vi.stubEnv("GITHUB_RUN_ID", publisher.runId);
   vi.stubEnv("GITHUB_RUN_ATTEMPT", publisher.attempt);
   vi.stubEnv("GITHUB_OUTPUT", join(directory, "output"));
-  vi.stubEnv("RELEASE_TAG", tag);
   vi.stubEnv("RELEASE_PACKAGE", "cycling-coach");
   vi.stubEnv("RUNNER_TEMP", directory);
-  vi.stubEnv("FAKE_ARTIFACT_ZIP", artifactZip);
   vi.stubEnv("FAKE_DIRECTORY", directory);
   vi.stubEnv("PATH", `${binaries}:${process.env.PATH}`);
   vi.stubGlobal(
@@ -339,6 +379,9 @@ beforeEach(() => {
       expect(new Headers(options?.headers).get("authorization")).toBe(
         "Bearer fixture-github-token",
       );
+      signals.push(options?.signal);
+      const failure = failures.get(path)?.shift();
+      if (failure !== undefined) return fail(failure);
       if (method !== "GET") {
         if (!mutations.has(path)) throw new Error("Unexpected GitHub mutation in fixture");
         return new Response(json(mutations.get(path)), { status: 201 });
@@ -460,6 +503,110 @@ describe("protected workflow and source identities", () => {
     await pending;
     expect(requests.filter((request) => request.path.includes("/jobs?"))).toHaveLength(12);
   });
+
+  it("starts under plain node without installed packages", () => {
+    const folder = join(directory, "plain");
+    mkdirSync(folder);
+    writeFileSync(join(folder, "package.json"), json({ type: "module" }));
+    for (const file of ["npm-release.ts", "npm-release-retry.ts"])
+      copyFileSync(fileURLToPath(new URL(file, import.meta.url)), join(folder, file));
+    const result = spawnSync(process.execPath, ["npm-release.ts", "restore"], {
+      cwd: folder,
+      encoding: "utf8",
+      env: {},
+    });
+    expect(result.stderr).toContain("Missing GITHUB_REPOSITORY");
+    expect(result.status).toBe(1);
+  });
+});
+
+describe("one failed call during a release", () => {
+  const artifactPath = "actions/artifacts/900";
+
+  it.each(["network", "timeout", "body", 429, 500, 503] as const)(
+    "reads from GitHub again after one failure: %s",
+    async (failure) => {
+      const waits = skipWaits();
+      failures.set(artifactPath, [failure]);
+      await expect(validateArtifact(reservation)).resolves.toBeUndefined();
+      expect(requestsTo(artifactPath)).toHaveLength(2);
+      expect(new Set(signals).size).toBe(2);
+      expect(waits).toHaveLength(1);
+    },
+  );
+
+  it.each([
+    ["network", "fetch failed"],
+    [503, "GitHub request failed with 503"],
+  ] as const)("stops after four reads that all fail: %s", async (failure, message) => {
+    const waits = skipWaits();
+    failures.set(artifactPath, Array<Failure>(9).fill(failure));
+    await expect(validateArtifact(reservation)).rejects.toThrow(message);
+    expect(requestsTo(artifactPath)).toHaveLength(4);
+    expect(waits).toHaveLength(3);
+    expect(waits).toEqual([...new Set(waits)].sort((left, right) => left - right));
+    expect(waits.every((wait) => wait > 0 && wait <= 10_000)).toBe(true);
+  });
+
+  it.each([
+    [404, "Expected an object"],
+    [401, "GitHub request failed with 401"],
+    [403, "GitHub request failed with 403"],
+    [422, "GitHub request failed with 422"],
+  ])("asks GitHub once when it answers %s", async (status, message) => {
+    const waits = skipWaits();
+    failures.set(artifactPath, [status]);
+    await expect(validateArtifact(reservation)).rejects.toThrow(message);
+    expect(requestsTo(artifactPath)).toHaveLength(1);
+    expect(waits).toEqual([]);
+  });
+
+  it.each(
+    ["git/tags", "git/refs"].flatMap((path) =>
+      (["network", "timeout", "body", 404, 429, 503] as const).map(
+        (failure) => [path, failure] as const,
+      ),
+    ),
+  )("sends a write to %s once when it fails: %s", async (path, failure) => {
+    const waits = skipWaits();
+    mutations.set("git/tags", { sha: "9".repeat(40) });
+    mutations.set("git/refs", {});
+    failures.set(path, [failure]);
+    await expect(runNpmRelease("begin", join(directory, "write"))).rejects.toThrow();
+    expect(requests.filter((request) => request.method !== "GET").map((write) => write.path)).toEqual(
+      path === "git/tags" ? ["git/tags"] : ["git/tags", "git/refs"],
+    );
+    expect(waits).toEqual([]);
+  });
+
+  it("downloads the prepared artifact again after one failed download", async () => {
+    const waits = skipWaits();
+    writeFileSync(join(directory, "gh-fails-once"), "");
+    await expect(restore(tag, join(directory, "restored"))).resolves.toMatchObject({
+      artifactId: "900",
+    });
+    expect(recorded("gh-calls")).toEqual([900, 900]);
+    expect(waits).toHaveLength(1);
+  });
+
+  it("downloads an artifact with another digest once and refuses it", async () => {
+    const waits = skipWaits();
+    vi.stubEnv("FAKE_ARTIFACT_ZIP", join(directory, "release-manifest.json"));
+    await expect(restore(tag, join(directory, "restored"))).rejects.toThrow(
+      "Artifact ZIP digest mismatch",
+    );
+    expect(recorded("gh-calls")).toEqual([900]);
+    expect(waits).toEqual([]);
+  });
+
+  it("downloads a publish receipt again after one failed download", async () => {
+    const waits = skipWaits();
+    const attempt = installReceipt();
+    writeFileSync(join(directory, "gh-fails-once"), "");
+    await expect(acceptedReceipt(reservation, attempt)).resolves.toBe(true);
+    expect(recorded("gh-calls")).toEqual([901, 901]);
+    expect(waits).toHaveLength(1);
+  });
 });
 
 describe("policy and sealed artifact gates", () => {
@@ -550,6 +697,34 @@ describe("policy and sealed artifact gates", () => {
     expect(outputs).toContain(`commit=${source}\n`);
     expect(outputs).toContain(`ref=${tag}\n`);
     expect(outputs).toContain("preparation_run_attempt=2\n");
+  });
+
+  it("restores a same-day -1 release from its own archives", async () => {
+    const sameDay = `${version}-1`;
+    installRelease(sameDay);
+    const destination = join(directory, "restored");
+    const restored = await restore(`cycling-coach@${sameDay}`, destination);
+    expect(restored.manifest).toEqual(manifest(release));
+    expect(restored.manifest.version).toBe(sameDay);
+    for (const name of ["cycling-coach", "enduragent"])
+      expect(existsSync(join(destination, `${name}-${sameDay}.tgz`)), name).toBe(true);
+  });
+
+  it("reserves nothing for archives that another invocation prepared", async () => {
+    await expect(runNpmRelease("reserve", directory)).rejects.toThrow(
+      "Preparation invocation mismatch",
+    );
+    expect(requests.every((request) => request.method === "GET")).toBe(true);
+  });
+
+  it("reserves nothing when the version already has a reservation", async () => {
+    vi.stubEnv("GITHUB_RUN_ID", preparation.runId);
+    vi.stubEnv("GITHUB_RUN_ATTEMPT", preparation.attempt);
+    vi.stubEnv("GITHUB_SHA", preparation.workflowCommit);
+    await expect(runNpmRelease("reserve", directory)).rejects.toThrow(
+      "A reservation already exists",
+    );
+    expect(requests.every((request) => request.method === "GET")).toBe(true);
   });
 
   it("rejects modified archive bytes and symlinked archives", () => {
@@ -704,8 +879,11 @@ describe("direct publication and retry evidence", () => {
 
   function installPublisher(
     result: "accepted" | "interrupted",
-    latest = "1998.8.6",
-    name: PackageName = "cycling-coach",
+    {
+      latest = "1998.8.6",
+      name = "cycling-coach",
+      failedViews = 0,
+    }: { latest?: string; name?: PackageName; failedViews?: number } = {},
   ) {
     installAttempt(name);
     const intent = name === "cycling-coach" ? "primary-intent" : "alias-intent";
@@ -719,7 +897,18 @@ describe("direct publication and retry evidence", () => {
         : "process.exitCode = 1;";
     writeFileSync(
       script,
-      `import {appendFileSync} from 'node:fs';\nconst args = process.argv.slice(2);\nif (args[0] === 'view') {\n  process.stdout.write(${JSON.stringify(`${latest}\n`)});\n} else {\n  appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args) + '\\n');\n  ${outcome}\n}\n`,
+      `import {appendFileSync, readFileSync} from 'node:fs';
+const args = process.argv.slice(2);
+if (args[0] === 'view') {
+  const views = ${JSON.stringify(join(directory, "publisher-views"))};
+  appendFileSync(views, JSON.stringify(args) + '\\n');
+  if (readFileSync(views, 'utf8').trim().split('\\n').length <= ${failedViews}) process.exitCode = 1;
+  else process.stdout.write(${JSON.stringify(`${latest}\n`)});
+} else {
+  appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args) + '\\n');
+  ${outcome}
+}
+`,
     );
     vi.stubEnv("PUBLISHER_NODE", process.execPath);
     vi.stubEnv("PUBLISHER_NPM", script);
@@ -738,6 +927,18 @@ describe("direct publication and retry evidence", () => {
     expect(() =>
       publishResponse(
         { "cycling-coach": { ...response()["cycling-coach"], size: 1 } },
+        release.archives[0],
+        version,
+      ),
+    ).toThrow("archive mismatch");
+    expect(() =>
+      publishResponse(
+        {
+          "cycling-coach": {
+            ...response()["cycling-coach"],
+            integrity: response("enduragent").enduragent.integrity,
+          },
+        },
         release.archives[0],
         version,
       ),
@@ -765,7 +966,7 @@ describe("direct publication and retry evidence", () => {
   it.each(["cycling-coach", "enduragent"] as const)(
     "publishes the exact %s archive straight to latest with provenance",
     async (name) => {
-      const calls = installPublisher("accepted", undefined, name);
+      const calls = installPublisher("accepted", { name });
       await runNpmRelease("publish", directory);
       expect(
         readFileSync(calls, "utf8")
@@ -802,8 +1003,11 @@ describe("direct publication and retry evidence", () => {
   );
 
   it("refuses to publish below the current npm latest before any request", async () => {
-    const calls = installPublisher("accepted", "1998.8.8");
+    const calls = installPublisher("accepted", { latest: "1998.8.8" });
+    const waits = skipWaits();
     await expect(runNpmRelease("publish", directory)).rejects.toThrow("newer npm latest");
+    expect(recorded("publisher-views")).toHaveLength(1);
+    expect(waits).toEqual([]);
     expect(existsSync(calls)).toBe(false);
     expect(existsSync(join(directory, "publish-receipt.json"))).toBe(false);
   });
@@ -821,6 +1025,89 @@ describe("direct publication and retry evidence", () => {
       expect(readFileSync(calls, "utf8").trim().split("\n")).toHaveLength(1);
     },
   );
+
+  it("looks up latest again after one failed lookup and publishes once", async () => {
+    installPublisher("accepted", { failedViews: 1 });
+    const waits = skipWaits();
+    await runNpmRelease("publish", directory);
+    expect(recorded("publisher-views")).toEqual(
+      Array(2).fill([
+        "view",
+        "cycling-coach@latest",
+        "version",
+        "--registry=https://registry.npmjs.org/",
+      ]),
+    );
+    expect(recorded("publisher-calls")).toHaveLength(1);
+    expect(waits).toHaveLength(1);
+  });
+
+  it("publishes nothing when every latest lookup fails", async () => {
+    installPublisher("accepted", { failedViews: 9 });
+    skipWaits();
+    await expect(runNpmRelease("publish", directory)).rejects.toThrow("Command failed");
+    expect(recorded("publisher-views")).toHaveLength(4);
+    expect(recorded("publisher-calls")).toEqual([]);
+    expect(existsSync(join(directory, "publish-receipt.json"))).toBe(false);
+  });
+
+  it("starts a failing publish once", async () => {
+    installPublisher("interrupted");
+    const waits = skipWaits();
+    await expect(runNpmRelease("publish", directory)).rejects.toThrow("Command failed");
+    expect(recorded("publisher-calls")).toHaveLength(1);
+    expect(waits).toEqual([]);
+  });
+
+  describe.each([
+    ["primary-intent", "cycling-coach"],
+    ["alias-intent", "enduragent"],
+  ] as const)("when GitHub still lists %s as running", (intent, name) => {
+    const path = `actions/runs/${publisher.runId}/attempts/${publisher.attempt}/jobs?per_page=100&page=1`;
+    const list = (status: string, conclusion: string | null) =>
+      routes.set(path, { jobs: [{ name: intent, status, conclusion }] });
+
+    it("publishes once the job is listed as successful", async () => {
+      installPublisher("accepted", { name });
+      list("in_progress", null);
+      const waits = skipWaits(() => list("completed", "success"));
+      await runNpmRelease("publish", directory);
+      expect(waits).toEqual([5_000]);
+      expect(requestsTo(path)).toHaveLength(2);
+      expect(recorded("publisher-calls")).toHaveLength(1);
+    });
+
+    it("stops after a minute", async () => {
+      installPublisher("accepted", { name });
+      list("in_progress", null);
+      const waits = skipWaits();
+      await expect(runNpmRelease("publish", directory)).rejects.toThrow(
+        `Required job ${intent} has not succeeded`,
+      );
+      expect(waits).toEqual(Array(11).fill(5_000));
+      expect(recorded("publisher-calls")).toEqual([]);
+    });
+
+    it("stops at once when the job failed", async () => {
+      installPublisher("accepted", { name });
+      list("completed", "failure");
+      const waits = skipWaits();
+      await expect(runNpmRelease("publish", directory)).rejects.toThrow(
+        `Required job ${intent} has not succeeded`,
+      );
+      expect(waits).toEqual([]);
+      expect(requestsTo(path)).toHaveLength(1);
+      expect(recorded("publisher-calls")).toEqual([]);
+    });
+  });
+
+  it("begins no enduragent attempt before cycling-coach has one", async () => {
+    vi.stubEnv("RELEASE_PACKAGE", "enduragent");
+    await expect(runNpmRelease("begin", join(directory, "resume"))).rejects.toThrow(
+      "Primary package has not been published",
+    );
+    expect(requests.every((request) => request.method === "GET")).toBe(true);
+  });
 });
 
 describe("recovery from an unclear publish outcome", () => {

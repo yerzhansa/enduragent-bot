@@ -11,6 +11,9 @@ import {
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+const { retryRead }: typeof import("./npm-release-retry.js") = await import(
+  new URL("npm-release-retry.ts", import.meta.url).href
+);
 const repository = "yerzhansa/enduragent-bot";
 const packages = ["cycling-coach", "enduragent"] as const;
 type PackageName = (typeof packages)[number];
@@ -59,6 +62,10 @@ const output = (name: string, value: string) => {
 };
 const run = (command: string, args: string[]) =>
   execFileSync(command, args, { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 }).trim();
+const downloadArtifact = (id: string, maxBuffer: number) =>
+  retryRead(() =>
+    execFileSync("gh", ["api", `repos/${repository}/actions/artifacts/${id}/zip`], { maxBuffer }),
+  );
 const registry = "--registry=https://registry.npmjs.org/";
 const integrity = (archive: Archive) =>
   `sha512-${Buffer.from(archive.sha512, "hex").toString("base64")}`;
@@ -154,20 +161,26 @@ function current(): Invocation {
 }
 
 async function github(path: string, body?: unknown, method = body === undefined ? "GET" : "POST") {
-  const response = await fetch(`https://api.github.com/repos/${repository}/${path}`, {
-    method,
-    headers: {
-      Authorization: `Bearer ${environment("GH_TOKEN")}`,
-      Accept: "application/vnd.github+json",
-      "X-GitHub-Api-Version": "2022-11-28",
-      ...(body === undefined ? {} : { "Content-Type": "application/json" }),
-    },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    signal: AbortSignal.timeout(30_000),
-  });
-  if (response.status === 404 && method === "GET") return null;
-  if (!response.ok) throw new Error(`GitHub request failed with ${response.status}`);
-  return response.json() as Promise<unknown>;
+  const headers = {
+    Authorization: `Bearer ${environment("GH_TOKEN")}`,
+    Accept: "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+    ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+  };
+  const send = async () => {
+    const response = await fetch(`https://api.github.com/repos/${repository}/${path}`, {
+      method,
+      headers,
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      signal: AbortSignal.timeout(30_000),
+    });
+    const { ok, status } = response;
+    if (status === 429 || status >= 500) throw new Error(`GitHub request failed with ${status}`);
+    return { ok, status, value: ok ? ((await response.json()) as unknown) : null };
+  };
+  const { ok, status, value } = await (method === "GET" ? retryRead(send) : send());
+  if (ok || (status === 404 && method === "GET")) return value;
+  throw new Error(`GitHub request failed with ${status}`);
 }
 
 export function validateRun(value: unknown, expected: Invocation, workflow: string, event: string) {
@@ -194,7 +207,7 @@ export async function validateInvocation(
   const path = `actions/runs/${expected.runId}/attempts/${expected.attempt}`;
   validateRun(await github(path), expected, workflow, event);
   if (!job) return;
-  const polls = job === "package-coordinator" ? 12 : 1;
+  const polls = ["package-coordinator", "primary-intent", "alias-intent"].includes(job) ? 12 : 1;
   for (let poll = 0; poll < polls; poll += 1) {
     const matches: Record<string, unknown>[] = [];
     for (let page = 1; ; page += 1) {
@@ -405,12 +418,7 @@ export async function restore(tag: string, directory: string) {
   await validateArtifact(value);
   mkdirSync(directory, { recursive: true });
   const archive = join(directory, "artifact.zip");
-  writeFileSync(
-    archive,
-    execFileSync("gh", ["api", `repos/${repository}/actions/artifacts/${value.artifactId}/zip`], {
-      maxBuffer: 64 * 1024 * 1024,
-    }),
-  );
+  writeFileSync(archive, await downloadArtifact(value.artifactId, 64 * 1024 * 1024));
   if (hash(readFileSync(archive)) !== value.artifactDigest)
     throw new Error("Artifact ZIP digest mismatch");
   const expected = [
@@ -480,13 +488,7 @@ export async function acceptedReceipt(
   )
     throw new Error("Publish receipt artifact identity mismatch");
   if (artifact.expired) return false;
-  const bytes = execFileSync(
-    "gh",
-    ["api", `repos/${repository}/actions/artifacts/${identifier(artifact.id)}/zip`],
-    {
-      maxBuffer: 1024 * 1024,
-    },
-  );
+  const bytes = await downloadArtifact(identifier(artifact.id), 1024 * 1024);
   if (artifact.digest !== `sha256:${hash(bytes)}`)
     throw new Error("Publish receipt artifact changed");
   const path = join(environment("RUNNER_TEMP"), `${name}.zip`);
@@ -773,10 +775,8 @@ export async function runNpmRelease(command: string, directory: string) {
     if (!archive) throw new Error("Missing archive");
     const publisher = (args: string[]) =>
       run(environment("PUBLISHER_NODE"), [environment("PUBLISHER_NPM"), ...args, registry]);
-    assertLatestIsNotNewer(
-      publisher(["view", `${name}@latest`, "version"]),
-      value.manifest.version,
-    );
+    const latest = await retryRead(() => publisher(["view", `${name}@latest`, "version"]));
+    assertLatestIsNotNewer(latest, value.manifest.version);
     const receipt = {
       status: "unknown",
       reservation: value.sha,
