@@ -1,6 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-import { inspectNpmAttestationClaims, verifyNpmProvenanceBundle } from "./npm-provenance.js";
+import {
+  inspectNpmAttestationClaims,
+  requireNpmVersion,
+  verifyNpmProvenanceBundle,
+} from "./npm-provenance.js";
 
 const npmVersion = "2026.8.7";
 
@@ -22,7 +26,7 @@ describe("advertised npm attestation claims", () => {
     repositoryOwnerId: "23091036",
   };
 
-  function attestation(predicateType: string, predicate: unknown) {
+  function attestation(predicateType: string, predicate: unknown, version = npmVersion) {
     const statement = {
       _type:
         predicateType === "https://slsa.dev/provenance/v1"
@@ -30,7 +34,7 @@ describe("advertised npm attestation claims", () => {
           : "https://in-toto.io/Statement/v0.1",
       subject: [
         {
-          name: `pkg:npm/cycling-coach@${npmVersion}`,
+          name: `pkg:npm/cycling-coach@${version}`,
           digest: { sha512: integrityBytes.toString("hex") },
         },
       ],
@@ -49,43 +53,48 @@ describe("advertised npm attestation claims", () => {
     commit = expectation.workflowCommit,
     ref = expectation.ref,
     eventName = expectation.eventName,
+    version = npmVersion,
   ) {
     return {
       attestations: [
-        attestation("https://slsa.dev/provenance/v1", {
-          buildDefinition: {
-            buildType: "https://slsa-framework.github.io/github-actions-buildtypes/workflow/v1",
-            internalParameters: {
-              github: {
-                event_name: eventName,
-                repository_id: expectation.repositoryId,
-                repository_owner_id: expectation.repositoryOwnerId,
+        attestation(
+          "https://slsa.dev/provenance/v1",
+          {
+            buildDefinition: {
+              buildType: "https://slsa-framework.github.io/github-actions-buildtypes/workflow/v1",
+              internalParameters: {
+                github: {
+                  event_name: eventName,
+                  repository_id: expectation.repositoryId,
+                  repository_owner_id: expectation.repositoryOwnerId,
+                },
               },
+              externalParameters: {
+                workflow: {
+                  ref,
+                  repository: expectation.repository,
+                  path: expectation.workflow,
+                },
+              },
+              resolvedDependencies: [
+                {
+                  uri: `git+${expectation.repository}@${ref}`,
+                  digest: { gitCommit: commit },
+                },
+              ],
             },
-            externalParameters: {
-              workflow: {
-                ref,
-                repository: expectation.repository,
-                path: expectation.workflow,
-              },
+            runDetails: {
+              builder: { id: "https://github.com/actions/runner/github-hosted" },
+              metadata: { invocationId: expectation.invocationId },
             },
-            resolvedDependencies: [
-              {
-                uri: `git+${expectation.repository}@${ref}`,
-                digest: { gitCommit: commit },
-              },
-            ],
           },
-          runDetails: {
-            builder: { id: "https://github.com/actions/runner/github-hosted" },
-            metadata: { invocationId: expectation.invocationId },
-          },
-        }),
-        attestation("https://github.com/npm/attestation/tree/main/specs/publish/v0.1", {
-          name: expectation.name,
-          version: expectation.version,
-          registry: "https://registry.npmjs.org",
-        }),
+          version,
+        ),
+        attestation(
+          "https://github.com/npm/attestation/tree/main/specs/publish/v0.1",
+          { name: expectation.name, version, registry: "https://registry.npmjs.org" },
+          version,
+        ),
       ],
     };
   }
@@ -153,6 +162,37 @@ describe("advertised npm attestation claims", () => {
         throw new TypeError("certificate identity mismatch");
       }),
     ).rejects.toThrow("certificate identity mismatch");
+  });
+
+  it.each([npmVersion, `${npmVersion}-1`, `${npmVersion}-12`])(
+    "verifies main dispatch provenance for release version %s",
+    async (version) => {
+      const main = { ref: "refs/heads/main", eventName: "workflow_dispatch" };
+      const verifyBundle = vi.fn(async () => undefined);
+      await verifyNpmProvenanceBundle(
+        document(expectation.workflowCommit, main.ref, main.eventName, version),
+        {
+          ...expectation,
+          ...main,
+          version: requireNpmVersion(version),
+          releaseTag: `cycling-coach@${version}`,
+        },
+        verifyBundle,
+      );
+      expect(verifyBundle).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(["-0", "-01", "-beta", "-1.2", "-", "-1-1", "+1"])(
+    "rejects the version suffix %s",
+    (suffix) => {
+      expect(() => requireNpmVersion(`${npmVersion}${suffix}`)).toThrow("version is invalid");
+    },
+  );
+
+  it("does not accept a same-day attestation for the base version", () => {
+    const sameDay = document(undefined, undefined, undefined, `${npmVersion}-1`);
+    expect(() => inspectNpmAttestationClaims(sameDay, expectation)).toThrow("subject digest");
   });
 
   it("rejects commit drift and duplicate provenance statements", () => {
