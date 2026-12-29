@@ -323,7 +323,7 @@
     "tools/check-fixture-privacy.ts": 2588,
     "tools/check-metric-parity.ts": 835,
     "tools/check-package-deps.ts": 877,
-    "tools/npm-release.ts": 900
+    "tools/npm-release.ts": 888
   },
   "lint-suppression": {
     "tools/build-capability-fixture.ts": 2,

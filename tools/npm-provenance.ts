@@ -29,7 +29,7 @@ export type NpmProvenanceBundleVerifier = (
   identity: NpmProvenanceIdentity,
 ) => Promise<void>;
 
-const npmVersionPattern = /^([1-9]\d{3})\.([1-9]|1[0-2])\.(0|[1-9]\d*)$/u;
+const npmVersionPattern = /^([1-9]\d{3})\.([1-9]|1[0-2])\.(0|[1-9]\d*)(?:-[1-9]\d*)?$/u;
 
 export function requireNpmVersion(value: unknown): string {
   if (typeof value !== "string" || !npmVersionPattern.test(value)) {

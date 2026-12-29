@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import {
-  chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -11,14 +11,14 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   acceptedReceipt,
   manifest,
   promoteLatest,
+  publishResponse,
   restore,
   runNpmRelease,
-  stageResponse,
   validateArtifact,
   validateInvocation,
   validatePolicies,
@@ -41,7 +41,6 @@ const catalog = {
   revision: 1,
   digest: "0".repeat(64),
 };
-const stageId = "12345678-1234-1234-1234-123456789abc";
 const policyRevision = "1998-08-07T00:00:00Z";
 const tagPolicy = (extra: Record<string, unknown> = {}) => ({
   id: 1,
@@ -63,6 +62,10 @@ const sha = (value: string | Buffer, algorithm = "sha256") =>
   createHash(algorithm).update(value).digest("hex");
 const routes = new Map<string, unknown>();
 const requests: { path: string; method: string; body?: unknown }[] = [];
+const mutations = new Map<string, unknown>();
+const publicFiles = new Map<string, Uint8Array<ArrayBuffer> | string>();
+type PackageName = "cycling-coach" | "enduragent";
+let binaries: string;
 let directory: string;
 let release: ReturnType<typeof manifest>;
 let reservation: {
@@ -93,7 +96,7 @@ function installRun(invocation: typeof preparation, workflow: string, event: str
   });
 }
 
-function installAttempt(name: "cycling-coach" | "enduragent" = "cycling-coach", owner = publisher) {
+function installAttempt(name: PackageName = "cycling-coach", owner = publisher) {
   const attempt = { reservation: reservationSha, name, publisher: owner };
   const attemptName = `npm-stage-attempt/${tag}/${name}`;
   const id = (name === "cycling-coach" ? "e" : "f").repeat(40);
@@ -112,42 +115,115 @@ function zip(name: string, folder: string, files: string[]) {
   return path;
 }
 
-function installReceipt(status = "accepted") {
-  const attempt = installAttempt();
-  const name = `npm-stage-receipt-${preparation.runId}-${preparation.attempt}-cycling-coach-${publisher.runId}-${publisher.attempt}`;
-  const folder = join(directory, "receipt");
+function receiptRoute(name: PackageName) {
+  const receipt = `npm-publish-receipt-${preparation.runId}-${preparation.attempt}-${name}-${publisher.runId}-${publisher.attempt}`;
+  return {
+    receipt,
+    path: `actions/runs/${publisher.runId}/artifacts?name=${receipt}&per_page=100`,
+  };
+}
+
+function installReceipt(
+  name: PackageName = "cycling-coach",
+  receipt: Record<string, unknown> = {},
+  artifact: Record<string, unknown> = {},
+) {
+  const attempt = installAttempt(name);
+  const route = receiptRoute(name);
+  const id = name === "cycling-coach" ? 901 : 902;
+  const folder = join(directory, `receipt-${name}`);
   mkdirSync(folder, { recursive: true });
   writeFileSync(
     join(folder, "receipt.json"),
     json({
-      status,
+      status: "accepted",
       reservation: reservationSha,
-      name: "cycling-coach",
+      name,
       publisher,
       manifestSha256: sha(json(release)),
-      stageId,
+      ...receipt,
     }),
   );
-  const path = zip(`receipt-${status}.zip`, folder, ["receipt.json"]);
-  routes.set(`actions/runs/${publisher.runId}/artifacts?name=${name}&per_page=100`, {
-    artifacts: [
-      {
-        id: 901,
-        name,
-        expired: false,
-        workflow_run: { id: Number(publisher.runId), head_sha: publisher.workflowCommit },
-        digest: `sha256:${sha(readFileSync(path))}`,
-      },
-    ],
-  });
-  vi.stubEnv("FAKE_RECEIPT_ZIP", path);
+  const path = zip(`receipt-${id}.zip`, folder, ["receipt.json"]);
+  const entry = {
+    id,
+    name: route.receipt,
+    expired: false,
+    workflow_run: { id: Number(publisher.runId), head_sha: publisher.workflowCommit },
+    digest: `sha256:${sha(readFileSync(path))}`,
+    ...artifact,
+  };
+  routes.set(route.path, { artifacts: [entry] });
   return attempt;
 }
+
+function publicMetadata(name: PackageName) {
+  const archive = release.archives.find((entry) => entry.name === name)!;
+  return {
+    name,
+    version,
+    dist: {
+      integrity: `sha512-${Buffer.from(archive.sha512, "hex").toString("base64")}`,
+      tarball: `https://registry.npmjs.org/${name}/-/${archive.filename}`,
+      attestations: {
+        url: `https://registry.npmjs.org/-/npm/v1/attestations/${name}@${version}`,
+      },
+    },
+  };
+}
+
+function installViews(views: Record<string, string>) {
+  writeFileSync(join(directory, "npm-views.json"), json(views));
+}
+
+function npmCalls(): unknown[] {
+  const path = join(directory, "npm-calls");
+  if (!existsSync(path)) return [];
+  return readFileSync(path, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+}
+
+const viewOf = (spec: string) => [
+  "view",
+  spec,
+  "--json",
+  "--registry=https://registry.npmjs.org/",
+];
+
+beforeAll(() => {
+  binaries = mkdtempSync(join(tmpdir(), "npm-release-binaries-"));
+  for (const [name, body] of Object.entries({
+    gh: `const {readFileSync} = require('node:fs');
+const id = /\\/(900|901|902)\\/zip$/.exec(process.argv[3] ?? '')?.[1];
+if (!id) throw new Error('Unexpected fake GitHub command');
+process.stdout.write(readFileSync(id === '900' ? process.env.FAKE_ARTIFACT_ZIP : process.env.FAKE_DIRECTORY + '/receipt-' + id + '.zip'));`,
+    npm: `const {appendFileSync, existsSync, readFileSync} = require('node:fs');
+const args = process.argv.slice(2);
+appendFileSync(process.env.FAKE_DIRECTORY + '/npm-calls', JSON.stringify(args) + '\\n');
+const views = process.env.FAKE_DIRECTORY + '/npm-views.json';
+const view = existsSync(views) ? JSON.parse(readFileSync(views, 'utf8'))[args[1]] : undefined;
+if (args[0] !== 'view' || view === undefined) {
+  process.stdout.write('{"error":{"code":"E404"}}');
+  process.exit(1);
+}
+process.stdout.write(view);`,
+    pnpm: `if (process.argv[2] !== 'verify-npm-provenance') throw new Error('Unexpected fake pnpm command');`,
+  }))
+    writeFileSync(join(binaries, name), `#!/usr/bin/env node\n${body}\n`, { mode: 0o755 });
+});
+
+afterAll(() => {
+  rmSync(binaries, { recursive: true, force: true });
+});
 
 beforeEach(() => {
   directory = mkdtempSync(join(tmpdir(), "npm-release-contract-"));
   routes.clear();
   requests.length = 0;
+  mutations.clear();
+  publicFiles.clear();
   const archives = (["cycling-coach", "enduragent"] as const).map((name) => {
     const folder = join(directory, name);
     mkdirSync(join(folder, "package"), { recursive: true });
@@ -244,18 +320,14 @@ beforeEach(() => {
   vi.stubEnv("RELEASE_PACKAGE", "cycling-coach");
   vi.stubEnv("RUNNER_TEMP", directory);
   vi.stubEnv("FAKE_ARTIFACT_ZIP", artifactZip);
-  const binaries = join(directory, "bin");
-  mkdirSync(binaries);
-  writeFileSync(
-    join(binaries, "gh"),
-    `#!/usr/bin/env node\nconst {readFileSync} = require('node:fs');\nconst path = process.argv[3];\nif (!path?.endsWith('/900/zip') && !path?.endsWith('/901/zip')) throw new Error('Unexpected fake GitHub command');\nprocess.stdout.write(readFileSync(path.endsWith('/900/zip') ? process.env.FAKE_ARTIFACT_ZIP : process.env.FAKE_RECEIPT_ZIP));\n`,
-  );
-  chmodSync(join(binaries, "gh"), 0o755);
+  vi.stubEnv("FAKE_DIRECTORY", directory);
   vi.stubEnv("PATH", `${binaries}:${process.env.PATH}`);
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: string | URL | Request, options?: RequestInit) => {
       const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
+      const publicFile = publicFiles.get(url.href);
+      if (publicFile !== undefined) return new Response(publicFile);
       expect(url.origin).toBe("https://api.github.com");
       const path = `${url.pathname.replace(`/repos/${repository}/`, "")}${url.search}`;
       const method = options?.method ?? "GET";
@@ -267,7 +339,10 @@ beforeEach(() => {
       expect(new Headers(options?.headers).get("authorization")).toBe(
         "Bearer fixture-github-token",
       );
-      if (method !== "GET") throw new Error("Unexpected GitHub mutation in fixture");
+      if (method !== "GET") {
+        if (!mutations.has(path)) throw new Error("Unexpected GitHub mutation in fixture");
+        return new Response(json(mutations.get(path)), { status: 201 });
+      }
       return new Response(routes.has(path) ? json(routes.get(path)) : "{}", {
         status: routes.has(path) ? 200 : 404,
       });
@@ -614,30 +689,54 @@ describe("latest promotion", () => {
   });
 });
 
-describe("staged publication and retry evidence", () => {
-  function response() {
-    const archive = release.archives[0];
+describe("direct publication and retry evidence", () => {
+  function response(name: PackageName = "cycling-coach") {
+    const archive = release.archives.find((entry) => entry.name === name)!;
     return {
-      "cycling-coach": {
+      [name]: {
         name: archive.name,
         version,
         size: archive.size,
         integrity: `sha512-${Buffer.from(archive.sha512, "hex").toString("base64")}`,
-        stageId,
       },
     };
   }
 
+  function installPublisher(
+    result: "accepted" | "interrupted",
+    latest = "1998.8.6",
+    name: PackageName = "cycling-coach",
+  ) {
+    installAttempt(name);
+    const intent = name === "cycling-coach" ? "primary-intent" : "alias-intent";
+    installRun(publisher, "release.yml", "workflow_dispatch", intent);
+    vi.stubEnv("RELEASE_PACKAGE", name);
+    const script = join(directory, "publisher.mjs");
+    const calls = join(directory, "publisher-calls");
+    const outcome =
+      result === "accepted"
+        ? `process.stdout.write(${JSON.stringify(json(response(name)))});`
+        : "process.exitCode = 1;";
+    writeFileSync(
+      script,
+      `import {appendFileSync} from 'node:fs';\nconst args = process.argv.slice(2);\nif (args[0] === 'view') {\n  process.stdout.write(${JSON.stringify(`${latest}\n`)});\n} else {\n  appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args) + '\\n');\n  ${outcome}\n}\n`,
+    );
+    vi.stubEnv("PUBLISHER_NODE", process.execPath);
+    vi.stubEnv("PUBLISHER_NPM", script);
+    vi.stubEnv("RECEIPT_PATH", join(directory, "publish-receipt.json"));
+    return calls;
+  }
+
   it("parses the package-keyed JSON emitted by npm 11.19.1", () => {
-    expect(stageResponse(response(), release.archives[0], version)).toBe(stageId);
-    expect(() => stageResponse(response()["cycling-coach"], release.archives[0], version)).toThrow(
-      "exactly the expected package",
-    );
-    expect(() => stageResponse({ ...response(), error: {} }, release.archives[0], version)).toThrow(
-      "exactly the expected package",
-    );
+    expect(publishResponse(response(), release.archives[0], version)).toBeUndefined();
     expect(() =>
-      stageResponse(
+      publishResponse(response()["cycling-coach"], release.archives[0], version),
+    ).toThrow("exactly the expected package");
+    expect(() =>
+      publishResponse({ ...response(), error: {} }, release.archives[0], version),
+    ).toThrow("exactly the expected package");
+    expect(() =>
+      publishResponse(
         { "cycling-coach": { ...response()["cycling-coach"], size: 1 } },
         release.archives[0],
         version,
@@ -645,20 +744,12 @@ describe("staged publication and retry evidence", () => {
     ).toThrow("archive mismatch");
   });
 
-  it("restores a verified accepted receipt and refuses to restage", async () => {
+  it("restores a verified accepted receipt and refuses to republish", async () => {
     installReceipt();
     await runNpmRelease("begin", join(directory, "resume"));
-    expect(readFileSync(join(directory, "output"), "utf8")).toContain("stage=false\n");
+    expect(readFileSync(join(directory, "output"), "utf8")).toContain("publish=false\n");
     expect(requests.every((request) => request.method === "GET")).toBe(true);
-  });
-
-  it.each(["missing", "unknown"])("does not restage an existing %s outcome", async (status) => {
-    if (status === "missing") installAttempt();
-    else installReceipt(status);
-    await expect(runNpmRelease("begin", join(directory, `resume-${status}`))).rejects.toThrow(
-      status === "missing" ? "Missing stage receipt" : "Unknown or mismatched stage outcome",
-    );
-    expect(requests.every((request) => request.method === "GET")).toBe(true);
+    expect(npmCalls()).toEqual([]);
   });
 
   it("does not trust a receipt from a different publisher commit", async () => {
@@ -671,26 +762,265 @@ describe("staged publication and retry evidence", () => {
     ).rejects.toThrow("identity mismatch");
   });
 
-  it.each(["accepted", "interrupted"])(
-    "records %s publication without a second request",
-    async (result) => {
-      installAttempt();
-      const script = join(directory, "publisher.mjs");
-      const calls = join(directory, "publisher-calls");
-      writeFileSync(
-        script,
-        `import {appendFileSync} from 'node:fs';\nappendFileSync(${JSON.stringify(calls)}, 'called\\n');\n${result === "accepted" ? `process.stdout.write(${JSON.stringify(json(response()))});` : "process.exitCode = 1;"}\n`,
-      );
-      vi.stubEnv("PUBLISHER_NODE", process.execPath);
-      vi.stubEnv("PUBLISHER_NPM", script);
-      vi.stubEnv("RECEIPT_PATH", join(directory, "stage-receipt.json"));
-      if (result === "accepted") await runNpmRelease("stage", directory);
-      else await expect(runNpmRelease("stage", directory)).rejects.toThrow();
-      expect(JSON.parse(readFileSync(join(directory, "stage-receipt.json"), "utf8")).status).toBe(
-        result === "accepted" ? "accepted" : "unknown",
-      );
-      await expect(runNpmRelease("stage", directory)).rejects.toThrow("EEXIST");
-      expect(readFileSync(calls, "utf8")).toBe("called\n");
+  it.each(["cycling-coach", "enduragent"] as const)(
+    "publishes the exact %s archive straight to latest with provenance",
+    async (name) => {
+      const calls = installPublisher("accepted", undefined, name);
+      await runNpmRelease("publish", directory);
+      expect(
+        readFileSync(calls, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line)),
+      ).toEqual([
+        [
+          "publish",
+          join(directory, `${name}-${version}.tgz`),
+          "--access",
+          "public",
+          "--ignore-scripts",
+          "--json",
+          "--provenance",
+          "--tag",
+          "latest",
+          "--fetch-retries=0",
+          "--fetch-timeout=30000",
+          "--registry=https://registry.npmjs.org/",
+        ],
+      ]);
     },
   );
+
+  it.each(["GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"])(
+    "refuses to publish an attempt that another %s owns",
+    async (identity) => {
+      const calls = installPublisher("accepted");
+      vi.stubEnv(identity, "790");
+      await expect(runNpmRelease("publish", directory)).rejects.toThrow("not owned");
+      expect(existsSync(calls)).toBe(false);
+    },
+  );
+
+  it("refuses to publish below the current npm latest before any request", async () => {
+    const calls = installPublisher("accepted", "1998.8.8");
+    await expect(runNpmRelease("publish", directory)).rejects.toThrow("newer npm latest");
+    expect(existsSync(calls)).toBe(false);
+    expect(existsSync(join(directory, "publish-receipt.json"))).toBe(false);
+  });
+
+  it.each(["accepted", "interrupted"] as const)(
+    "records %s publication without a second request",
+    async (result) => {
+      const calls = installPublisher(result);
+      if (result === "accepted") await runNpmRelease("publish", directory);
+      else await expect(runNpmRelease("publish", directory)).rejects.toThrow();
+      expect(JSON.parse(readFileSync(join(directory, "publish-receipt.json"), "utf8")).status).toBe(
+        result === "accepted" ? "accepted" : "unknown",
+      );
+      await expect(runNpmRelease("publish", directory)).rejects.toThrow("EEXIST");
+      expect(readFileSync(calls, "utf8").trim().split("\n")).toHaveLength(1);
+    },
+  );
+});
+
+describe("recovery from an unclear publish outcome", () => {
+  const sites = [
+    { site: "an earlier cycling-coach attempt", running: "cycling-coach", unclear: "cycling-coach" },
+    { site: "an earlier enduragent attempt", running: "enduragent", unclear: "enduragent" },
+    { site: "cycling-coach before enduragent", running: "enduragent", unclear: "cycling-coach" },
+  ] as const;
+  type Site = (typeof sites)[number];
+  const evidence = {
+    unknown: (name: PackageName) => installReceipt(name, { status: "unknown" }),
+    missing: (name: PackageName) => {
+      installAttempt(name);
+      routes.set(receiptRoute(name).path, { artifacts: [] });
+    },
+    expired: (name: PackageName) => {
+      installReceipt(name, {}, { expired: true });
+      rmSync(join(directory, `receipt-${name === "cycling-coach" ? 901 : 902}.zip`));
+    },
+  };
+  const across = <Entry>(entries: readonly Entry[]) =>
+    sites.flatMap((site) => entries.map((entry) => [site.site, entry, site] as const));
+
+  function resume({ running, unclear }: Site) {
+    if (unclear === "enduragent") installReceipt("cycling-coach");
+    vi.stubEnv("RELEASE_PACKAGE", running);
+    vi.stubEnv("GITHUB_RUN_ID", "790");
+    return runNpmRelease("begin", join(directory, "resume"));
+  }
+
+  function outputs() {
+    const path = join(directory, "output");
+    return existsSync(path) ? readFileSync(path, "utf8") : "";
+  }
+
+  function expectStopped() {
+    expect(requests.every((request) => request.method === "GET")).toBe(true);
+    expect(outputs()).not.toContain("publish=");
+  }
+
+  it.each(across(Object.keys(evidence) as (keyof typeof evidence)[]))(
+    "accepts %s (receipt %s) when npm has the prepared archive",
+    async (_site, kind, site) => {
+      evidence[kind](site.unclear);
+      const spec = `${site.unclear}@${version}`;
+      installViews({ [spec]: json(publicMetadata(site.unclear)) });
+      const created = site.running === site.unclear ? [] : [site.running];
+      if (created.length > 0) {
+        mutations.set("git/tags", { sha: "9".repeat(40) });
+        mutations.set("git/refs", {});
+      }
+      await resume(site);
+      expect(npmCalls()).toEqual([viewOf(spec)]);
+      expect(outputs()).toContain(`publish=${created.length > 0}\n`);
+      expect(requests.filter((request) => request.method !== "GET")).toEqual(
+        created.flatMap((name) => {
+          const attemptTag = `npm-stage-attempt/${tag}/${name}`;
+          const attempt = {
+            reservation: reservationSha,
+            name,
+            publisher: { ...publisher, runId: "790" },
+          };
+          return [
+            {
+              path: "git/tags",
+              method: "POST",
+              body: {
+                tag: attemptTag,
+                message: json(attempt),
+                object: publisher.workflowCommit,
+                type: "commit",
+              },
+            },
+            {
+              path: "git/refs",
+              method: "POST",
+              body: { ref: `refs/tags/${attemptTag}`, sha: "9".repeat(40) },
+            },
+          ];
+        }),
+      );
+    },
+  );
+
+  it.each(across(Object.keys(evidence) as (keyof typeof evidence)[]))(
+    "stops for %s (receipt %s) when npm does not have the version",
+    async (_site, kind, site) => {
+      evidence[kind](site.unclear);
+      await expect(resume(site)).rejects.toThrow(
+        `Unclear publish outcome: cannot read ${site.unclear}@${version} from the public npm registry; refusing to publish it again`,
+      );
+      expect(npmCalls()).toEqual([viewOf(`${site.unclear}@${version}`)]);
+      expectStopped();
+    },
+  );
+
+  const wrongPublicVersions: Record<string, (name: PackageName) => string> = {
+    "another integrity": (name) =>
+      json({ ...publicMetadata(name), dist: { integrity: `sha512-${"A".repeat(86)}==` } }),
+    "no integrity": (name) => json({ ...publicMetadata(name), dist: undefined }),
+    "another version": (name) => json({ ...publicMetadata(name), version: "1998.8.6" }),
+    "another name": (name) => json({ ...publicMetadata(name), name: "cycling" }),
+    "several versions": (name) => json([publicMetadata(name)]),
+    "no output": () => "",
+    "broken output": () => "{",
+  };
+  it.each(across(Object.keys(wrongPublicVersions)))(
+    "stops for %s when npm reports %s",
+    async (_site, kind, site) => {
+      evidence.unknown(site.unclear);
+      const spec = `${site.unclear}@${version}`;
+      installViews({ [spec]: wrongPublicVersions[kind](site.unclear) });
+      await expect(resume(site)).rejects.toThrow(
+        /^Unclear publish outcome: .*(?:cannot read|is not the prepared archive).*; refusing to publish it again$/u,
+      );
+      expect(npmCalls()).toEqual([viewOf(spec)]);
+      expectStopped();
+    },
+  );
+
+  const unknown = { status: "unknown" };
+  const otherRun = { id: 1, head_sha: publisher.workflowCommit };
+  const otherCommit = { id: Number(publisher.runId), head_sha: source };
+  const mismatches: Record<string, (name: PackageName) => void> = {
+    "another reservation": (name) =>
+      installReceipt(name, { ...unknown, reservation: "f".repeat(40) }),
+    "another package": (name) => installReceipt(name, { ...unknown, name: "cycling" }),
+    "another publisher": (name) => installReceipt(name, { ...unknown, publisher: preparation }),
+    "another manifest": (name) =>
+      installReceipt(name, { ...unknown, manifestSha256: "0".repeat(64) }),
+    "an unexpected status": (name) => installReceipt(name, { status: "rejected" }),
+    "another artifact digest": (name) =>
+      installReceipt(name, unknown, { digest: `sha256:${"0".repeat(64)}` }),
+    "another artifact name": (name) => installReceipt(name, unknown, { name: "receipt" }),
+    "another artifact run": (name) => installReceipt(name, unknown, { workflow_run: otherRun }),
+    "another artifact commit": (name) =>
+      installReceipt(name, unknown, { workflow_run: otherCommit }),
+    "an expired artifact from another commit": (name) =>
+      installReceipt(name, unknown, { workflow_run: otherCommit, expired: true }),
+    "no expiry state": (name) => installReceipt(name, unknown, { expired: undefined }),
+    "two artifacts": (name) => {
+      installReceipt(name, unknown);
+      const { path } = receiptRoute(name);
+      const { artifacts } = routes.get(path) as { artifacts: unknown[] };
+      routes.set(path, { artifacts: [...artifacts, ...artifacts] });
+    },
+    "no artifact list": (name) => {
+      installAttempt(name);
+    },
+  };
+  it.each(across(Object.keys(mismatches)))(
+    "never asks npm about %s when its receipt has %s",
+    async (_site, kind, site) => {
+      mismatches[kind](site.unclear);
+      installViews({ [`${site.unclear}@${version}`]: json(publicMetadata(site.unclear)) });
+      await expect(resume(site)).rejects.toThrow(/^Publish receipt/u);
+      expect(npmCalls()).toEqual([]);
+      expectStopped();
+    },
+  );
+});
+
+describe("public verification", () => {
+  function installPublic(latest: Record<PackageName, string>) {
+    const views: Record<string, string> = {};
+    for (const archive of release.archives) {
+      installAttempt(archive.name);
+      const metadata = publicMetadata(archive.name);
+      views[`${archive.name}@${version}`] = json(metadata);
+      views[`${archive.name}@latest`] = `${latest[archive.name]}\n`;
+      publicFiles.set(
+        metadata.dist.tarball,
+        new Uint8Array(readFileSync(join(directory, `${archive.name}-${version}.tgz`))),
+      );
+      publicFiles.set(metadata.dist.attestations.url, "{}");
+    }
+    installViews(views);
+    vi.stubEnv("REPOSITORY_ID", "1");
+    vi.stubEnv("REPOSITORY_OWNER_ID", "2");
+  }
+
+  it("requires both exact archives and both latest tags", async () => {
+    installPublic({ "cycling-coach": version, enduragent: version });
+    await expect(runNpmRelease("verify-public", join(directory, "ok"))).resolves.toBeUndefined();
+    installPublic({ "cycling-coach": version, enduragent: "1998.8.6" });
+    await expect(runNpmRelease("verify-public", join(directory, "old"))).rejects.toThrow(
+      "npm latest is not this release for both packages",
+    );
+  });
+
+  it.each(["name", "version", "dist"])("rejects public metadata with another %s", async (field) => {
+    installPublic({ "cycling-coach": version, enduragent: version });
+    const metadata = { ...publicMetadata("enduragent"), [field]: { integrity: "other" } };
+    installViews({
+      [`cycling-coach@${version}`]: json(publicMetadata("cycling-coach")),
+      [`enduragent@${version}`]: json(metadata),
+    });
+    for (const command of ["verify-public", "reconcile"])
+      await expect(runNpmRelease(command, join(directory, command))).rejects.toThrow(
+        `enduragent@${version} is not the prepared archive`,
+      );
+  });
 });

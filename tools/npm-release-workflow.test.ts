@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { parse } from "yaml";
 import { z } from "zod";
+import { runJobGraph, type GraphJob, type JobRun, type Scenario } from "./github-job-graph.js";
 
 const stepSchema = z.object({
   id: z.string().optional(),
@@ -22,6 +23,7 @@ const jobSchema = z.object({
   environment: z.string().optional(),
   permissions: z.record(z.string(), z.string()).default({}),
   env: z.record(z.string(), z.string()).default({}),
+  outputs: z.record(z.string(), z.string()).default({}),
   steps: z.array(stepSchema),
 });
 const workflowSchema = z.object({
@@ -330,13 +332,13 @@ describe("protected-main npm workflow boundaries", () => {
         }
       }
     }
-    for (const name of ["primary-stage", "alias-stage"]) {
+    for (const name of ["primary-publish", "alias-publish"]) {
       const source = job(release, name);
-      const stage = source.steps.find((step) => step.run?.includes("npm-release.ts stage"));
+      const publish = source.steps.find((step) => step.run?.includes("npm-release.ts publish"));
       const receipt = source.steps.find((step) =>
         step.uses?.startsWith("actions/upload-artifact@"),
       );
-      expect(stage?.env, name).toMatchObject({
+      expect(publish?.env, name).toMatchObject({
         PUBLISHER_NPM: "${{ runner.temp }}/publisher/package/bin/npm-cli.js",
         RECEIPT_PATH: receipt?.with.path,
       });
@@ -358,7 +360,7 @@ describe("protected-main npm workflow boundaries", () => {
     for (const name of Object.keys(release.jobs)) expect(reachesGate(name), name).toBe(true);
   });
 
-  it("keeps dependency installation outside tag and stage coordinators", () => {
+  it("keeps dependency installation outside tag and publish coordinators", () => {
     for (const name of ["package-coordinator"]) {
       expect(script(job(coordinator, name))).not.toMatch(/(?:pnpm|npm)\s+(?:install|ci|exec)/);
       expect(job(coordinator, name).steps.some((step) => step.uses?.startsWith("pnpm/"))).toBe(
@@ -370,8 +372,8 @@ describe("protected-main npm workflow boundaries", () => {
       "reserve",
       "primary-intent",
       "alias-intent",
-      "primary-stage",
-      "alias-stage",
+      "primary-publish",
+      "alias-publish",
     ]) {
       expect(script(job(release, name)), name).not.toMatch(
         /(?:pnpm|npm)\s+(?:install|ci|exec|run)/,
@@ -396,15 +398,15 @@ describe("protected-main npm workflow boundaries", () => {
     }
   });
 
-  it("grants publishing identity only to the two stage jobs", () => {
+  it("grants publishing identity only to the two publish jobs", () => {
     expect(release.permissions).toEqual({ contents: "read" });
     expect(
       Object.entries(release.jobs)
         .filter(([, value]) => value.permissions["id-token"] === "write")
         .map(([name]) => name)
         .sort(),
-    ).toEqual(["alias-stage", "primary-stage"]);
-    for (const name of ["primary-stage", "alias-stage"]) {
+    ).toEqual(["alias-publish", "primary-publish"]);
+    for (const name of ["primary-publish", "alias-publish"]) {
       expect(job(release, name).environment).toBe("npm-production");
       expect(job(release, name).permissions).toEqual({
         actions: "read",
@@ -424,13 +426,13 @@ describe("protected-main npm workflow boundaries", () => {
     }
   });
 
-  it("pins the administrator-verified reservation policy in every reserve, intent, and stage job", () => {
+  it("pins the administrator-verified reservation policy in every reserve, intent, and publish job", () => {
     for (const name of [
       "reserve",
       "primary-intent",
       "alias-intent",
-      "primary-stage",
-      "alias-stage",
+      "primary-publish",
+      "alias-publish",
     ]) {
       const source = job(release, name);
       expect(source.env, name).toMatchObject({
@@ -484,27 +486,26 @@ describe("protected-main npm workflow boundaries", () => {
     expect(dependencies(job(release, "primary-intent"))).toContain("reserve");
   });
 
-  it("restores exact archives before staging and retains outcomes even on failure", () => {
-    for (const name of ["primary-stage", "alias-stage"]) {
+  it("restores exact archives before publishing and retains outcomes even on failure", () => {
+    for (const name of ["primary-publish", "alias-publish"]) {
       const source = job(release, name);
-      const intent = name === "primary-stage" ? "primary-intent" : "alias-intent";
-      expect(source.if).toBe(`needs.${intent}.outputs.stage == 'true'`);
+      const intent = name === "primary-publish" ? "primary-intent" : "alias-intent";
       expect(dependencies(source)).toContain(intent);
       const restoreIndex = source.steps.findIndex((step) =>
         step.run?.includes("npm-release.ts restore"),
       );
-      const stageIndex = source.steps.findIndex((step) =>
-        step.run?.includes("npm-release.ts stage"),
+      const publishIndex = source.steps.findIndex((step) =>
+        step.run?.includes("npm-release.ts publish"),
       );
       const receipt = source.steps.find((step) =>
         step.uses?.startsWith("actions/upload-artifact@"),
       );
       expect(restoreIndex, name).toBeGreaterThan(0);
-      expect(stageIndex, name).toBeGreaterThan(restoreIndex);
+      expect(publishIndex, name).toBeGreaterThan(restoreIndex);
       expect(receipt?.if).toBe("always()");
       expect(receipt?.with["if-no-files-found"]).toBe("error");
       expect(script(source).indexOf("sha512sum --check")).toBeLessThan(
-        script(source).indexOf("npm-release.ts stage"),
+        script(source).indexOf("npm-release.ts publish"),
       );
       expect(script(source).match(/[a-f0-9]{128}/g)).toEqual(
         script(job(release, "publisher-tools")).match(/[a-f0-9]{128}/g),
@@ -516,14 +517,241 @@ describe("protected-main npm workflow boundaries", () => {
         expect(step.with["digest-mismatch"]).toBe("error");
       }
     }
-    expect(dependencies(job(release, "alias-intent"))).toContain("primary-stage");
-    expect(job(release, "alias-intent").if).toContain(
-      "needs.primary-stage.result == 'success' || needs.primary-stage.result == 'skipped'",
+    expect(dependencies(job(release, "alias-intent"))).toContain("primary-publish");
+  });
+
+  it.each(["primary-intent", "alias-intent"])(
+    "%s exports the decision that npm-release.ts begin writes",
+    (name) => {
+      const source = job(release, name);
+      expect(source.outputs).toEqual({
+        publish: "${{ steps.intent.outputs.publish }}",
+        receipt_name: "${{ steps.intent.outputs.receipt_name }}",
+      });
+      expect(source.steps.find((step) => step.id === "intent")?.run).toContain(
+        "npm-release.ts begin",
+      );
+    },
+  );
+
+  it("publishes directly to latest with no staging or approval step", () => {
+    for (const [name, source] of Object.entries(release.jobs)) {
+      expect(script(source), name).not.toMatch(/npm-release\.ts stage|npm(?:-cli\.js)? stage/);
+      expect(JSON.stringify(source.steps), name).not.toMatch(/human approval/i);
+    }
+    expect(Object.keys(release.jobs).filter((name) => name.endsWith("-stage"))).toEqual([]);
+  });
+
+  it("verifies and writes release notes in the same run once both packages are public", () => {
+    const verify = job(release, "verify-npm-publication");
+    expect(dependencies(verify)).toEqual(["parse-tag", "alias-intent", "alias-publish"]);
+    expect(verify.permissions).toEqual({ contents: "read", actions: "read" });
+    expect(script(verify)).toContain("npm-release.ts verify-public");
+    const notes = job(release, "publish-package-only-release");
+    expect(dependencies(notes)).toEqual(["parse-tag", "verify-npm-publication"]);
+  });
+});
+
+describe("release job graph", () => {
+  const publishing = [
+    "primary-intent",
+    "primary-publish",
+    "alias-intent",
+    "alias-publish",
+    "verify-npm-publication",
+    "publish-package-only-release",
+  ] as const;
+  type PublishingJob = (typeof publishing)[number];
+  const failed = { result: "failure" } as const;
+  const attempt = { outputs: { publish: "true" } };
+  const alreadyPublished = { outputs: { publish: "false" } };
+  const nothingPublished = { "primary-intent": attempt, "alias-intent": attempt };
+  const primaryPublished = { "primary-intent": alreadyPublished, "alias-intent": attempt };
+  const bothPublished = { "primary-intent": alreadyPublished, "alias-intent": alreadyPublished };
+  const graph: Record<string, GraphJob> = Object.fromEntries(
+    Object.entries(release.jobs).map(([name, value]) => [
+      name,
+      { if: value.if, needs: dependencies(value) },
+    ]),
+  );
+
+  function simulate(
+    phase: "prepare" | "resume" | "finalize",
+    outcomes: Scenario["outcomes"] = nothingPublished,
+    options: { ref?: string; cancelled?: Scenario["cancelled"]; jobs?: typeof graph } = {},
+  ): ReadonlyMap<string, JobRun> {
+    return runJobGraph(options.jobs ?? graph, {
+      github: { ref: options.ref ?? "refs/heads/main", event_name: "workflow_dispatch" },
+      inputs: { phase },
+      outcomes,
+      cancelled: options.cancelled,
+    });
+  }
+
+  function started(runs: ReadonlyMap<string, JobRun>): PublishingJob[] {
+    return publishing.filter((name) => runs.get(name)?.result !== "skipped");
+  }
+
+  const upTo = (name: PublishingJob) => publishing.slice(0, publishing.indexOf(name) + 1);
+
+  it.each([
+    ["prepare publishes both packages", "prepare", nothingPublished, publishing],
+    ["resume publishes both packages when neither is public", "resume", nothingPublished, publishing],
+    [
+      "resume publishes only enduragent when cycling-coach is public",
+      "resume",
+      primaryPublished,
+      publishing.filter((name) => name !== "primary-publish"),
+    ],
+    [
+      "resume only verifies when both packages are public",
+      "resume",
+      bothPublished,
+      publishing.filter((name) => !name.endsWith("-publish")),
+    ],
+    [
+      "finalize only verifies and writes the release",
+      "finalize",
+      nothingPublished,
+      ["verify-npm-publication", "publish-package-only-release"],
+    ],
+  ] as const)("%s", (_title, phase, outcomes, expected) => {
+    expect(started(simulate(phase, outcomes))).toEqual(expected);
+  });
+
+  it.each(["prepare-catalog", "build", "test", "smoke", "reserve"])(
+    "prepare publishes no earlier reservation after a failed %s",
+    (name) => {
+      expect(started(simulate("prepare", { ...nothingPublished, [name]: failed }))).toEqual([]);
+    },
+  );
+
+  it.each([
+    ["prepare", "neither package public", nothingPublished],
+    ["resume", "neither package public", nothingPublished],
+    ["resume", "cycling-coach public", primaryPublished],
+    ["resume", "both packages public", bothPublished],
+  ] as const)(
+    "%s with %s uses up no publish attempt when publisher-tools fails",
+    (phase, _state, outcomes) => {
+      expect(started(simulate(phase, { ...outcomes, "publisher-tools": failed }))).toEqual([]);
+    },
+  );
+
+  it.each(["primary-intent", "alias-intent"])(
+    "%s waits for publisher-tools even when every other job succeeds",
+    (name) => {
+      const alone = Object.fromEntries(
+        Object.keys(graph).map((key) => [key, key === name ? graph[key] : { needs: [] }]),
+      );
+      const result = (outcomes: Scenario["outcomes"]) =>
+        simulate("prepare", outcomes, { jobs: alone }).get(name)?.result;
+      expect(result({})).toBe("success");
+      expect(result({ "publisher-tools": failed })).toBe("skipped");
+    },
+  );
+
+  it("finalize verifies without publisher-tools", () => {
+    const runs = simulate("finalize");
+    expect(runs.get("publisher-tools")?.result).toBe("skipped");
+    expect(runs.get("publish-package-only-release")?.result).toBe("success");
+  });
+
+  describe.each(["prepare", "resume"] as const)("%s", (phase) => {
+    it.each(["primary-intent", "primary-publish", "alias-intent", "alias-publish"] as const)(
+      "stops after a failed %s",
+      (name) => {
+        const outcomes = { ...nothingPublished, [name]: { ...attempt, ...failed } };
+        expect(started(simulate(phase, outcomes))).toEqual(upTo(name));
+      },
     );
-    expect(dependencies(job(release, "publish-package-only-release"))).toContain(
-      "verify-npm-publication",
+
+    it.each(["primary-intent", "alias-intent"] as const)(
+      "accepts a skipped publish job only when %s reported an earlier publication",
+      (name) => {
+        const outcomes = { ...nothingPublished, [name]: { outputs: {} } };
+        expect(started(simulate(phase, outcomes))).toEqual(upTo(name));
+      },
     );
-    expect(job(release, "verify-npm-publication").if).toBe("inputs.phase == 'finalize'");
+
+    it.each([...publishing, "parse-tag", "publisher-tools"])(
+      "starts nothing more once the run is cancelled during or after %s",
+      (name) => {
+        const allowed = started(simulate(phase)).filter(
+          (entry) => publishing.indexOf(entry) <= publishing.findIndex((other) => other === name),
+        );
+        for (const when of ["during", "after"] as const) {
+          const runs = simulate(phase, nothingPublished, { cancelled: { when, job: name } });
+          expect(started(runs), when).toEqual(allowed);
+          expect(runs.get(name)?.result, when).toBe(when === "during" ? "cancelled" : "success");
+        }
+      },
+    );
+  });
+
+  it.each(["prepare", "resume", "finalize"] as const)("%s starts no job outside main", (phase) => {
+    const runs = simulate(phase, nothingPublished, { ref: "refs/heads/feature" });
+    expect([...runs.values()].every((run) => run.result === "skipped")).toBe(true);
+  });
+
+  it.each(["parse-tag", "verify-npm-publication"])(
+    "finalize writes no release after a failed %s",
+    (name) => {
+      const runs = simulate("finalize", { [name]: failed });
+      expect(runs.get("publish-package-only-release")?.result).toBe("skipped");
+    },
+  );
+});
+
+describe("GitHub job condition rules", () => {
+  const context = { github: { ref: "refs/heads/main" }, inputs: { phase: "resume" } };
+
+  function lastJob(condition: string | undefined, scenario: Partial<Scenario> = {}) {
+    const jobs = {
+      first: { needs: [] },
+      middle: { if: "always()", needs: ["first"] },
+      last: { if: condition, needs: ["middle"] },
+    };
+    return runJobGraph(jobs, { ...context, ...scenario }).get("last")?.result;
+  }
+
+  it.each([undefined, "inputs.phase == 'resume'", "success()"])(
+    "applies success() over the whole dependency chain to %s",
+    (condition) => {
+      expect(lastJob(condition)).toBe("success");
+      for (const result of ["failure", "skipped"] as const)
+        expect(lastJob(condition, { outcomes: { first: { result } } })).toBe("skipped");
+    },
+  );
+
+  it.each([
+    ["always()", "success", "success"],
+    ["${{ !cancelled() }}", "success", "skipped"],
+    ["failure()", "success", "skipped"],
+    ["${{ !cancelled() && needs.middle.result == 'failure' }}", "skipped", "skipped"],
+  ])("evaluates %s after a failed ancestor and after a cancel", (condition, afterFailure, afterCancel) => {
+    expect(lastJob(condition, { outcomes: { first: { result: "failure" } } })).toBe(afterFailure);
+    expect(lastJob(condition, { cancelled: { when: "after", job: "middle" } })).toBe(afterCancel);
+  });
+
+  it.each([
+    ["inputs.phase == 'RESUME'", "success"],
+    ["inputs.phase != 'resume' || github.ref == 'refs/heads/main' && !(inputs.phase == '')", "success"],
+    ["needs.middle.outputs.publish == ''", "success"],
+    ["needs.middle.outputs.publish == 'false'", "skipped"],
+  ])("compares %s like GitHub", (condition, expected) => {
+    expect(lastJob(condition)).toBe(expected);
+  });
+
+  it.each([
+    "needs.first.result == 'success'",
+    "secrets.TOKEN == ''",
+    "contains(github.ref, 'main')",
+    "always() always()",
+    "(always()",
+    "inputs.phase > 'a'",
+  ])("refuses to guess at %s", (condition) => {
+    expect(() => lastJob(condition)).toThrow(/Unsupported workflow|cannot see/u);
   });
 });
 
@@ -571,8 +799,8 @@ describe("release catalog pin jobs", () => {
 
   it("does not prepare a catalog pin on resume or finalize", () => {
     expect(script(job(release, "parse-tag"))).not.toContain("models:release-pin");
-    expect(script(job(release, "primary-stage"))).not.toContain("models:release-pin");
-    expect(script(job(release, "alias-stage"))).not.toContain("models:release-pin");
+    expect(script(job(release, "primary-publish"))).not.toContain("models:release-pin");
+    expect(script(job(release, "alias-publish"))).not.toContain("models:release-pin");
     expect(script(job(release, "verify-npm-publication"))).not.toContain("models:release-pin");
   });
 });
